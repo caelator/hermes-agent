@@ -1,9 +1,15 @@
 """Tests for agent/context_compressor.py — compression logic, thresholds, truncation fallback."""
 
+import json
+
 import pytest
 from unittest.mock import patch, MagicMock
 
-from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX
+from agent.context_compressor import (
+    ContextCompressor,
+    SUMMARY_PREFIX,
+    _SUMMARY_TOKENS_CEILING,
+)
 
 
 @pytest.fixture()
@@ -300,6 +306,78 @@ class TestCompressWithClient:
         contents = [m.get("content", "") for m in result]
         assert any(c.startswith(SUMMARY_PREFIX) for c in contents)
         assert len(result) < len(msgs)
+
+    def test_summary_prompt_is_compact_and_non_recursive(self):
+        """Summary instructions should avoid recursively preserving verbose handoffs."""
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "compact summary"
+        captured = {}
+
+        def fake_call_llm(**kwargs):
+            captured["prompt"] = kwargs["messages"][0]["content"]
+            captured["max_tokens"] = kwargs["max_tokens"]
+            return mock_response
+
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+
+        turns = [
+            {"role": "user", "content": "please fix context bloat"},
+            {"role": "assistant", "content": "working"},
+        ]
+
+        with patch("agent.context_compressor.call_llm", side_effect=fake_call_llm):
+            summary = c._generate_summary(turns)
+
+        prompt = captured["prompt"]
+        assert summary.startswith(SUMMARY_PREFIX)
+        assert "at most 8 bullets" in prompt
+        assert "Omit stale resolved discussion" in prompt
+        assert "Resolved Questions" not in prompt
+        assert "Relevant Files" not in prompt
+        assert "Remaining Work" not in prompt
+        assert "continue numbering" not in prompt
+        assert captured["max_tokens"] <= _SUMMARY_TOKENS_CEILING
+
+    def test_default_summary_target_ratio_matches_compact_config(self):
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+
+        assert c.summary_target_ratio == 0.18
+
+    def test_summary_max_tokens_headroom_is_capped_at_summary_ceiling(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "compact summary"
+        captured = {}
+
+        def fake_call_llm(**kwargs):
+            captured["max_tokens"] = kwargs["max_tokens"]
+            return mock_response
+
+        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+
+        turns = [
+            {"role": "user", "content": "x" * 100_000},
+            {"role": "assistant", "content": "y" * 100_000},
+        ]
+
+        with patch("agent.context_compressor.call_llm", side_effect=fake_call_llm):
+            c._generate_summary(turns)
+
+        assert c._compute_summary_budget(turns) == c.max_summary_tokens
+        assert c.max_summary_tokens == _SUMMARY_TOKENS_CEILING
+        assert captured["max_tokens"] == _SUMMARY_TOKENS_CEILING
+
+    def test_summary_docstring_describes_compact_current_template(self):
+        doc = ContextCompressor._generate_summary.__doc__ or ""
+
+        assert "compact" in doc.lower()
+        assert "bounded" in doc.lower()
+        assert "Resolved/Pending" not in doc
+        assert "Remaining Work" not in doc
 
     def test_summarization_does_not_split_tool_call_pairs(self):
         mock_client = MagicMock()
@@ -651,14 +729,14 @@ class TestSummaryTargetRatio:
         assert c.tail_token_budget == 200_000
 
     def test_summary_cap_scales_with_context(self):
-        """Max summary tokens should be 5% of context, capped at 12K."""
+        """Max summary tokens should be 5% of context, capped at 6K."""
+        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+        assert c.max_summary_tokens == 5_000  # 100K * 0.05
+
         with patch("agent.context_compressor.get_model_context_length", return_value=200_000):
             c = ContextCompressor(model="test", quiet_mode=True)
-        assert c.max_summary_tokens == 10_000  # 200K * 0.05
-
-        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
-            c = ContextCompressor(model="test", quiet_mode=True)
-        assert c.max_summary_tokens == 12_000  # capped at 12K ceiling
+        assert c.max_summary_tokens == 6_000  # capped at 6K ceiling
 
     def test_ratio_clamped(self):
         """Ratio should be clamped to [0.10, 0.80]."""
@@ -846,6 +924,104 @@ class TestTokenBudgetTailProtection:
         # so it might or might not be pruned depending on boundary
         assert isinstance(pruned, int)
 
+    def test_context_sanitizer_bounds_recent_large_tool_result_and_redacts_secret(self, budget_compressor):
+        c = budget_compressor
+        sample_value = "sk-test" + "-secret-value-1234567890"
+        messages = [
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "call_recent", "function": {"name": "terminal", "arguments": '{"command":"printenv"}'}}]},
+            {"role": "tool", "tool_call_id": "call_recent", "content": f"TOKEN={sample_value}\n" + "x" * 12000},
+        ]
+
+        result = c._sanitize_large_messages_for_context(messages)
+
+        assert messages[1]["content"].startswith("TOKEN=sk-test")
+        sanitized = result[1]["content"]
+        assert "large tool output omitted" in sanitized
+        assert "tool_call_id=call_recent" in sanitized
+        assert "12," in sanitized or "120" in sanitized
+        assert sample_value not in sanitized
+        assert "[REDACTED]" in sanitized
+        assert len(sanitized) < 500
+
+    def test_context_sanitizer_bounds_recent_large_tool_call_arguments_as_valid_json(self, budget_compressor):
+        c = budget_compressor
+        sample_value = "password=" + "super-secret-value"
+        args = json.dumps({
+            "path": "/tmp/context.txt",
+            "content": "# header\n" + sample_value + "\n" + "body " * 3000,
+        })
+        messages = [
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "call_args", "type": "function", "function": {"name": "write_file", "arguments": args}}]},
+            {"role": "tool", "tool_call_id": "call_args", "content": '{"ok": true}'},
+        ]
+
+        result = c._sanitize_large_messages_for_context(messages)
+        sanitized_args = result[0]["tool_calls"][0]["function"]["arguments"]
+        parsed = json.loads(sanitized_args)
+
+        assert parsed["path"] == "/tmp/context.txt"
+        assert "super-secret-value" not in sanitized_args
+        assert "[REDACTED]" in sanitized_args
+        assert parsed["content"].endswith("...[truncated]")
+        assert len(sanitized_args) < len(args)
+
+    def test_context_sanitizer_bounds_large_non_json_tool_call_arguments(self, budget_compressor):
+        c = budget_compressor
+        args = "password=" + "non-json-value\n" + "body " * 3000
+        messages = [
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "call_args", "type": "function", "function": {"name": "legacy", "arguments": args}}]},
+        ]
+
+        result = c._sanitize_large_messages_for_context(messages)
+        sanitized_args = result[0]["tool_calls"][0]["function"]["arguments"]
+
+        assert "large non-JSON tool arguments omitted" in sanitized_args
+        assert "non-json-value" not in sanitized_args
+        assert "[REDACTED]" in sanitized_args
+        assert len(sanitized_args) < 500
+
+    def test_summary_serialization_redacts_secret_like_content_and_args(self, budget_compressor):
+        c = budget_compressor
+        args = json.dumps({"command": "deploy", "password": "short-value"})
+        messages = [
+            {"role": "assistant", "content": "running", "tool_calls": [{"function": {"name": "terminal", "arguments": args}}]},
+            {"role": "tool", "tool_call_id": "call_summary", "content": "secret=summary-secret\ncompleted"},
+        ]
+
+        serialized = c._serialize_for_summary(messages)
+
+        assert "summary-secret" not in serialized
+        assert "short-value" not in serialized
+        assert "[REDACTED]" in serialized
+
+    def test_compress_sanitizes_protected_tail_tool_payloads(self, budget_compressor):
+        c = budget_compressor
+        c.tail_token_budget = 1000
+        args = json.dumps({"path": "/tmp/big.txt", "content": "secret=tail-secret\n" + "a" * 12000})
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "start"},
+            {"role": "assistant", "content": "middle 1"},
+            {"role": "user", "content": "middle 2"},
+            {"role": "assistant", "content": "middle 3"},
+            {"role": "user", "content": "middle 4"},
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "tail_call", "type": "function", "function": {"name": "write_file", "arguments": args}}]},
+            {"role": "tool", "tool_call_id": "tail_call", "content": "tail-secret\n" + "z" * 14000},
+            {"role": "user", "content": "continue"},
+        ]
+
+        with patch.object(c, "_generate_summary", return_value=f"{SUMMARY_PREFIX}\ncompact"):
+            result = c.compress(messages, current_tokens=120_000)
+
+        serialized = json.dumps(result)
+        assert "tail-secret" not in serialized
+        assert "large tool output omitted" in serialized
+        assert len(serialized) < 6000
+
 
 class TestUpdateModelBudgets:
     """Regression: update_model() must recalculate token budgets."""
@@ -901,10 +1077,13 @@ class TestTruncateToolCallArgsJson:
         assert parsed["content"].endswith("...[truncated]")
         assert len(shrunk) < len(original)
 
-    def test_non_json_arguments_pass_through(self):
+    def test_non_json_arguments_are_replaced_with_placeholder(self):
         shrink = self._helper()
         not_json = "this is not json at all, " * 50
-        assert shrink(not_json) == not_json
+        shrunk = shrink(not_json)
+        assert "large non-JSON tool arguments omitted" in shrunk
+        assert "original_chars=" in shrunk
+        assert len(shrunk) < len(not_json)
 
     def test_short_string_leaves_unchanged(self):
         import json as _json

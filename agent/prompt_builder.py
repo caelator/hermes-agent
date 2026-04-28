@@ -28,6 +28,17 @@ from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
+_SKILL_DESCRIPTION_MAX_CHARS = 140
+_CATEGORY_DESCRIPTION_MAX_CHARS = 180
+
+
+def _compact_prompt_description(text: str, max_chars: int) -> str:
+    """Return a one-line description sized for the always-on system prompt."""
+    compact = " ".join(str(text or "").split())
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 1].rstrip() + "…"
+
 # ---------------------------------------------------------------------------
 # Context file scanning — detect prompt injection in AGENTS.md, .cursorrules,
 # SOUL.md before they get injected into the system prompt.
@@ -797,7 +808,10 @@ def build_skills_system_prompt(
     else:
         index_lines = []
         for category in sorted(skills_by_category.keys()):
-            cat_desc = category_descriptions.get(category, "")
+            cat_desc = _compact_prompt_description(
+                category_descriptions.get(category, ""),
+                _CATEGORY_DESCRIPTION_MAX_CHARS,
+            )
             if cat_desc:
                 index_lines.append(f"  {category}: {cat_desc}")
             else:
@@ -808,6 +822,7 @@ def build_skills_system_prompt(
                 if name in seen:
                     continue
                 seen.add(name)
+                desc = _compact_prompt_description(desc, _SKILL_DESCRIPTION_MAX_CHARS)
                 if desc:
                     index_lines.append(f"    - {name}: {desc}")
                 else:
@@ -815,26 +830,15 @@ def build_skills_system_prompt(
 
         result = (
             "## Skills (mandatory)\n"
-            "Before replying, scan the skills below. If a skill matches or is even partially relevant "
-            "to your task, you MUST load it with skill_view(name) and follow its instructions. "
-            "Err on the side of loading — it is always better to have context you don't need "
-            "than to miss critical steps, pitfalls, or established workflows. "
-            "Skills contain specialized knowledge — API endpoints, tool-specific commands, "
-            "and proven workflows that outperform general-purpose approaches. Load the skill "
-            "even if you think you could handle the task with basic tools like web_search or terminal. "
-            "Skills also encode the user's preferred approach, conventions, and quality standards "
-            "for tasks like code review, planning, and testing — load them even for tasks you "
-            "already know how to do, because the skill defines how it should be done here.\n"
-            "If a skill has issues, fix it with skill_manage(action='patch').\n"
-            "After difficult/iterative tasks, offer to save as a skill. "
-            "If a skill you loaded was missing steps, had wrong commands, or needed "
-            "pitfalls you discovered, update it before finishing.\n"
-            "\n"
+            "Scan the compact skill index below before replying. If a skill is relevant, "
+            "load the full instructions with skill_view(name) and follow them. "
+            "Use the index for discovery only; do not infer missing procedure details from "
+            "the short descriptions. Patch stale or incorrect skills with skill_manage.\n\n"
             "<available_skills>\n"
             + "\n".join(index_lines) + "\n"
             "</available_skills>\n"
             "\n"
-            "Only proceed without loading a skill if genuinely none are relevant to the task."
+            "Proceed without loading a skill only when none are relevant."
         )
 
     # ── Store in LRU cache ────────────────────────────────────────────

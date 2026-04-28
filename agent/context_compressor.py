@@ -4,17 +4,17 @@ Self-contained class with its own OpenAI client for summarization.
 Uses auxiliary model (cheap/fast) to summarize middle turns while
 protecting head and tail context.
 
-Improvements over v2:
-  - Structured summary template with Resolved/Pending question tracking
+Current behavior:
+  - Compact, bounded summary template focused on active task and essential state
   - Summarizer preamble: "Do not respond to any questions" (from OpenCode)
   - Handoff framing: "different assistant" (from Codex) to create separation
-  - "Remaining Work" replaces "Next Steps" to avoid reading as active instructions
+  - Concise sections that avoid recursively preserving old compaction handoffs
   - Clear separator when summary merges into tail message
-  - Iterative summary updates (preserves info across multiple compactions)
+  - Iterative summary updates that keep only still-relevant state
   - Token-budget tail protection instead of fixed message count
   - Tool output pruning before LLM summarization (cheap pre-pass)
-  - Scaled summary budget (proportional to compressed content)
-  - Richer tool call/result detail in summarizer input
+  - Scaled summary budget with an absolute ceiling
+  - Redacted, bounded tool call/result detail in summarizer input
 """
 
 import hashlib
@@ -52,12 +52,15 @@ LEGACY_SUMMARY_PREFIX = "[CONTEXT SUMMARY]:"
 # Minimum tokens for the summary output
 _MIN_SUMMARY_TOKENS = 2000
 # Proportion of compressed content to allocate for summary
-_SUMMARY_RATIO = 0.20
+_SUMMARY_RATIO = 0.12
 # Absolute ceiling for summary tokens (even on very large context windows)
-_SUMMARY_TOKENS_CEILING = 12_000
+_SUMMARY_TOKENS_CEILING = 6_000
 
 # Placeholder used when pruning old tool results
 _PRUNED_TOOL_PLACEHOLDER = "[Old tool output cleared to save context space]"
+_CONTEXT_TOOL_RESULT_MAX_CHARS = 2000
+_CONTEXT_TOOL_RESULT_PREVIEW_CHARS = 200
+_CONTEXT_TOOL_ARGS_MAX_CHARS = 2000
 
 # Chars per token rough estimate
 _CHARS_PER_TOKEN = 4
@@ -105,6 +108,17 @@ def _append_text_to_content(content: Any, text: str, *, prepend: bool = False) -
     return text + rendered if prepend else rendered + text
 
 
+def _redact_context_sensitive_text(text: str) -> str:
+    """Redact obvious secret-like key/value pairs in context-bound text."""
+    redacted = redact_sensitive_text(text)
+    redacted = re.sub(
+        r"(?i)\b(api[_-]?key|token|password|passwd|pwd|secret|credential|connection[_ -]?string)\b\s*[:=]\s*([\"']?)[^\s\"']+",
+        lambda m: f"{m.group(1)}={m.group(2)}[REDACTED]",
+        redacted,
+    )
+    return re.sub(r"(?i)\b[\w.-]*secret[\w.-]*\b", "[REDACTED]", redacted)
+
+
 def _truncate_tool_call_args_json(args: str, head_chars: int = 200) -> str:
     """Shrink long string values inside a tool-call arguments JSON blob while
     preserving JSON validity.
@@ -123,23 +137,28 @@ def _truncate_tool_call_args_json(args: str, head_chars: int = 200) -> str:
     and the session gets stuck re-sending the same broken history on every
     turn. See issue #11762 for the observed loop.
 
-    This helper parses the arguments, shrinks long string leaves inside the
+    The helper parses the arguments, shrinks long string leaves inside the
     parsed structure, and re-serialises. Non-string values (paths, ints,
     booleans) are preserved intact. If the arguments are not valid JSON
-    to begin with — some model backends use non-JSON tool arguments — the
-    original string is returned unchanged rather than replaced with
-    something neither we nor the backend can parse.
+    to begin with — some model backends use non-JSON tool arguments — an
+    inspectable redacted placeholder is returned so oversized raw arguments
+    do not survive in model context.
     """
     try:
         parsed = json.loads(args)
     except (ValueError, TypeError):
-        return args
+        preview = _redact_context_sensitive_text(str(args)[:head_chars])
+        return (
+            "[large non-JSON tool arguments omitted from model context: "
+            f"original_chars={len(str(args)):,}, preview={preview!r}]"
+        )
 
     def _shrink(obj: Any) -> Any:
         if isinstance(obj, str):
-            if len(obj) > head_chars:
-                return obj[:head_chars] + "...[truncated]"
-            return obj
+            redacted = _redact_context_sensitive_text(obj)
+            if len(redacted) > head_chars:
+                return redacted[:head_chars] + "...[truncated]"
+            return redacted
         if isinstance(obj, dict):
             return {k: _shrink(v) for k, v in obj.items()}
         if isinstance(obj, list):
@@ -332,7 +351,7 @@ class ContextCompressor(ContextEngine):
         threshold_percent: float = 0.50,
         protect_first_n: int = 3,
         protect_last_n: int = 20,
-        summary_target_ratio: float = 0.20,
+        summary_target_ratio: float = 0.18,
         quiet_mode: bool = False,
         summary_model_override: str = None,
         base_url: str = "",
@@ -571,6 +590,53 @@ class ContextCompressor(ContextEngine):
 
         return result, pruned
 
+    def _sanitize_large_messages_for_context(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Bound bulky tool payloads before returning messages to model context.
+
+        Compression deliberately preserves the protected tail, but a recent
+        tool result or tool-call argument can still be tens of thousands of
+        characters and survive every compaction.  This pass keeps protocol
+        structure intact while replacing oversized context payloads with small,
+        deterministic references/snippets.  The transcript stored elsewhere is
+        not mutated.
+        """
+        sanitized: List[Dict[str, Any]] = []
+        for msg in messages:
+            new_msg = msg.copy()
+
+            if msg.get("role") == "tool":
+                content = msg.get("content")
+                if isinstance(content, str) and len(content) > _CONTEXT_TOOL_RESULT_MAX_CHARS:
+                    preview = _redact_context_sensitive_text(content[:_CONTEXT_TOOL_RESULT_PREVIEW_CHARS])
+                    new_msg["content"] = (
+                        "[large tool output omitted from model context: "
+                        f"tool_call_id={msg.get('tool_call_id', '?')}, "
+                        f"original_chars={len(content):,}, "
+                        f"preview={preview!r}]"
+                    )
+
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                new_tool_calls = []
+                modified = False
+                for tc in msg.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        new_tool_calls.append(tc)
+                        continue
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments", "")
+                    if isinstance(args, str) and len(args) > _CONTEXT_TOOL_ARGS_MAX_CHARS:
+                        new_args = _truncate_tool_call_args_json(args)
+                        if new_args != args:
+                            tc = {**tc, "function": {**fn, "arguments": new_args}}
+                            modified = True
+                    new_tool_calls.append(tc)
+                if modified:
+                    new_msg["tool_calls"] = new_tool_calls
+
+            sanitized.append(new_msg)
+
+        return sanitized
+
     # ------------------------------------------------------------------
     # Summarization
     # ------------------------------------------------------------------
@@ -580,7 +646,7 @@ class ContextCompressor(ContextEngine):
 
         The maximum scales with the model's context window (5% of context,
         capped at ``_SUMMARY_TOKENS_CEILING``) so large-context models get
-        richer summaries instead of being hard-capped at 8K tokens.
+        richer summaries without exceeding the compact handoff ceiling.
         """
         content_tokens = estimate_messages_tokens_rough(turns_to_summarize)
         budget = int(content_tokens * _SUMMARY_RATIO)
@@ -609,7 +675,7 @@ class ContextCompressor(ContextEngine):
         parts = []
         for msg in turns:
             role = msg.get("role", "unknown")
-            content = redact_sensitive_text(msg.get("content") or "")
+            content = _redact_context_sensitive_text(msg.get("content") or "")
 
             # Tool results: keep enough content for the summarizer
             if role == "tool":
@@ -630,7 +696,7 @@ class ContextCompressor(ContextEngine):
                         if isinstance(tc, dict):
                             fn = tc.get("function", {})
                             name = fn.get("name", "?")
-                            args = redact_sensitive_text(fn.get("arguments", ""))
+                            args = _redact_context_sensitive_text(fn.get("arguments", ""))
                             # Truncate long arguments but keep enough for context
                             if len(args) > self._TOOL_ARGS_MAX:
                                 args = args[:self._TOOL_ARGS_HEAD] + "..."
@@ -651,12 +717,12 @@ class ContextCompressor(ContextEngine):
         return "\n\n".join(parts)
 
     def _generate_summary(self, turns_to_summarize: List[Dict[str, Any]], focus_topic: str = None) -> Optional[str]:
-        """Generate a structured summary of conversation turns.
+        """Generate a compact, bounded summary of conversation turns.
 
-        Uses a structured template (Goal, Progress, Decisions, Resolved/Pending
-        Questions, Files, Remaining Work) with explicit preamble telling the
-        summarizer not to answer questions.  When a previous summary exists,
-        generates an iterative update instead of summarizing from scratch.
+        Uses a concise current-state template with explicit preamble telling
+        the summarizer not to answer questions.  When a previous summary
+        exists, generates an iterative update that keeps only still-relevant
+        state instead of recursively preserving old handoff details.
 
         Args:
             focus_topic: Optional focus string for guided compression.  When
@@ -697,65 +763,42 @@ class ContextCompressor(ContextEngine):
             "do not preserve their values."
         )
 
-        # Shared structured template (used by both paths).
+        # Shared compact template (used by both paths). Keep the handoff useful
+        # without recursively preserving every historical tool call.
         _template_sections = f"""## Active Task
-[THE SINGLE MOST IMPORTANT FIELD. Copy the user's most recent request or
-task assignment verbatim — the exact words they used. If multiple tasks
-were requested and only some are done, list only the ones NOT yet completed.
-The next assistant must pick up exactly here. Example:
-"User asked: 'Now refactor the auth module to use JWT instead of sessions'"
-If no outstanding task exists, write "None."]
+[Latest unfinished user request, verbatim if short. If none, write "None."]
 
 ## Goal
-[What the user is trying to accomplish overall]
+[One or two sentences describing the user's overall objective.]
 
 ## Constraints & Preferences
-[User preferences, coding style, constraints, important decisions]
+[Only durable constraints/preferences needed to continue safely.]
 
 ## Completed Actions
-[Numbered list of concrete actions taken — include tool used, target, and outcome.
-Format each as: N. ACTION target — outcome [tool: name]
-Example:
-1. READ config.py:45 — found `==` should be `!=` [tool: read_file]
-2. PATCH config.py:45 — changed `==` to `!=` [tool: patch]
-3. TEST `pytest tests/` — 3/50 failed: test_parse, test_validate, test_edge [tool: terminal]
-Be specific with file paths, commands, line numbers, and results.]
+[Condense history into at most 8 bullets. Include exact file paths, commands,
+commit IDs, failures, or test results only when needed to avoid repeat work.]
 
 ## Active State
-[Current working state — include:
-- Working directory and branch (if applicable)
-- Modified/created files with brief note on each
-- Test status (X/Y passing)
-- Any running processes or servers
-- Environment details that matter]
+[Working directory/branch, modified files, test status, running processes, and
+other current state required to resume.]
 
 ## In Progress
-[Work currently underway — what was being done when compaction fired]
+[Work underway at compaction time, or "None."]
 
 ## Blocked
-[Any blockers, errors, or issues not yet resolved. Include exact error messages.]
-
-## Key Decisions
-[Important technical decisions and WHY they were made]
-
-## Resolved Questions
-[Questions the user asked that were ALREADY answered — include the answer so the next assistant does not re-answer them]
+[Unresolved blockers/errors with exact messages, or "None."]
 
 ## Pending User Asks
-[Questions or requests from the user that have NOT yet been answered or fulfilled. If none, write "None."]
-
-## Relevant Files
-[Files read, modified, or created — with brief note on each]
-
-## Remaining Work
-[What remains to be done — framed as context, not instructions]
+[Unanswered/unfulfilled user requests, or "None."]
 
 ## Critical Context
-[Any specific values, error messages, configuration details, or data that would be lost without explicit preservation. NEVER include API keys, tokens, passwords, or credentials — write [REDACTED] instead.]
+[Specific values that would be costly to rediscover. NEVER include API keys,
+tokens, passwords, secrets, credentials, or connection strings — write
+[REDACTED] instead.]
 
-Target ~{summary_budget} tokens. Be CONCRETE — include file paths, command outputs, error messages, line numbers, and specific values. Avoid vague descriptions like "made some changes" — say exactly what changed.
-
-Write only the summary body. Do not include any preamble or prefix."""
+Target ~{summary_budget} tokens, but prefer the shortest complete summary.
+Omit stale resolved discussion, repeated compaction summaries, and raw tool
+outputs unless they are essential. Write only the summary body."""
 
         if self._previous_summary:
             # Iterative update: preserve existing info, add new progress
@@ -769,7 +812,7 @@ PREVIOUS SUMMARY:
 NEW TURNS TO INCORPORATE:
 {content_to_summarize}
 
-Update the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new completed actions to the numbered list (continue numbering). Move items from "In Progress" to "Completed Actions" when done. Move answered questions to "Resolved Questions". Update "Active State" to reflect current state. Remove information only if it is clearly obsolete. CRITICAL: Update "## Active Task" to reflect the user's most recent unfulfilled request — this is the most important field for task continuity.
+Update the summary using this exact structure. Preserve only still-relevant state needed to continue, fold new progress into concise bullets, drop obsolete/resolved material, and update "## Active Task" to the latest unfulfilled user request.
 
 {_template_sections}"""
         else:
@@ -804,7 +847,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                     "api_mode": self.api_mode,
                 },
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": int(summary_budget * 1.3),
+                "max_tokens": min(int(summary_budget * 1.3), _SUMMARY_TOKENS_CEILING),
                 # timeout resolved from auxiliary.compression.timeout config by call_llm
             }
             if self.summary_model:
@@ -816,7 +859,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                 content = str(content) if content else ""
             # Redact the summary output as well — the summarizer LLM may
             # ignore prompt instructions and echo back secrets verbatim.
-            summary = redact_sensitive_text(content.strip())
+            summary = _redact_context_sensitive_text(content.strip())
             # Store for iterative updates on next compaction
             self._previous_summary = summary
             self._summary_failure_cooldown_until = 0.0
@@ -1281,6 +1324,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         self.compression_count += 1
 
         compressed = self._sanitize_tool_pairs(compressed)
+        compressed = self._sanitize_large_messages_for_context(compressed)
 
         new_estimate = estimate_messages_tokens_rough(compressed)
         saved_estimate = display_tokens - new_estimate

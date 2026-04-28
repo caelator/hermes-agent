@@ -18,7 +18,6 @@ from agent.prompt_builder import (
     build_skills_system_prompt,
     build_nous_subscription_prompt,
     build_context_files_prompt,
-    build_environment_hints,
     CONTEXT_FILE_MAX_CHARS,
     DEFAULT_AGENT_IDENTITY,
     TOOL_USE_ENFORCEMENT_GUIDANCE,
@@ -265,6 +264,28 @@ class TestBuildSkillsSystemPrompt:
         assert "python-debug" in result
         assert "Debug Python scripts" in result
         assert "available_skills" in result
+
+    def test_skills_prompt_is_compact_for_long_descriptions(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "verbose-skill"
+        skills_dir.mkdir(parents=True)
+        long_description = " ".join(["Detailed workflow guidance"] * 40)
+        (skills_dir / "SKILL.md").write_text(
+            f"---\nname: verbose-skill\ndescription: {long_description}\n---\n"
+        )
+        long_category_description = " ".join(["Category guidance"] * 40)
+        (tmp_path / "skills" / "coding" / "DESCRIPTION.md").write_text(
+            f"---\ndescription: {long_category_description}\n---\n"
+        )
+
+        result = build_skills_system_prompt()
+
+        assert "verbose-skill" in result
+        assert long_description not in result
+        assert long_category_description not in result
+        assert "..." in result or "…" in result
+        assert "Err on the side of loading" not in result
+        assert len(result) < 900
 
     def test_deduplicates_skills(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

@@ -191,6 +191,15 @@ class TestValidateSignature:
         req = _mock_request(headers={"X-Webhook-Signature": sig})
         assert adapter._validate_signature(req, body, secret) is True
 
+    def test_validate_sentry_hook_signature_valid(self):
+        """Sentry's body HMAC-SHA256 header is accepted."""
+        adapter = _make_adapter()
+        body = b'{"action": "created", "data": {"issue": {}}}'
+        secret = "sentry-client-secret"
+        sig = _generic_signature(body, secret)
+        req = _mock_request(headers={"Sentry-Hook-Signature": sig})
+        assert adapter._validate_signature(req, body, secret) is True
+
     def test_validate_generic_v2_signature_valid(self):
         """Valid X-Webhook-Signature-V2 (timestamp-bound) is accepted."""
         adapter = _make_adapter()

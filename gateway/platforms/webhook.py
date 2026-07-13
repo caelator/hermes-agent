@@ -977,6 +977,15 @@ class WebhookAdapter(BasePlatformAdapter):
             ).hexdigest()
             return hmac.compare_digest(v2_sig, expected_v2)
 
+        # Sentry custom integrations: Sentry-Hook-Signature = <hex HMAC-SHA256
+        # of the raw body using the integration client secret. Sentry does not
+        # include a timestamp in this signature scheme, so route idempotency
+        # limits duplicate processing after authentication.
+        sentry_sig = request.headers.get("Sentry-Hook-Signature", "")
+        if sentry_sig:
+            expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+            return hmac.compare_digest(sentry_sig.removeprefix("sha256="), expected)
+
         # Generic V1 (legacy): X-Webhook-Signature = <hex HMAC-SHA256 of body>
         # (deprecated — no replay protection, since the signature only
         # covers the body: a captured (body, signature) pair replays

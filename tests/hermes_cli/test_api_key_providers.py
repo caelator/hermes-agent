@@ -1028,6 +1028,11 @@ class TestKimiMoonshotModelListIsolation:
         from hermes_cli.main import _PROVIDER_MODELS
         assert len(_PROVIDER_MODELS["kimi-coding"]) >= 1
 
+    def test_kimi_k3_is_available_on_moonshot_picker(self):
+        from hermes_cli.main import _PROVIDER_MODELS
+
+        assert "kimi-k3" in _PROVIDER_MODELS["moonshot"]
+
 
 # =============================================================================
 # Hugging Face provider model list tests

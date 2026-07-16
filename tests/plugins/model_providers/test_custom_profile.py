@@ -97,6 +97,14 @@ class TestCustomReasoningWireShape:
         )
         assert eb.get("think") is not True
 
+    def test_k3_forces_max_effort_without_custom_think_toggle(self, custom_profile):
+        """Named K3 custom providers must use Moonshot's K3 wire contract."""
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": False}, model="kimi-k3"
+        )
+        assert eb == {}
+        assert tl == {"reasoning_effort": "max"}
+
 
 class TestCustomReasoningWithNumCtx:
     """Ollama num_ctx and reasoning are independent and compose."""

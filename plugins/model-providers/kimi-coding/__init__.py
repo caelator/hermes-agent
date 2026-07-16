@@ -31,6 +31,13 @@ class KimiProfile(ProviderProfile):
         extra_body = {}
         top_level = {}
 
+        # K3 is always-thinking and rejects K2's ``thinking`` toggle. Its
+        # native API requires the fixed top-level effort value instead, even
+        # when Hermes' general reasoning setting was disabled or lower.
+        model = str(context.get("model") or "").strip().lower()
+        if model.rsplit("/", 1)[-1] == "kimi-k3":
+            return extra_body, {"reasoning_effort": "max"}
+
         if not reasoning_config or not isinstance(reasoning_config, dict):
             # No config → thinking enabled, let the server pick the depth.
             # (Previously also sent reasoning_effort="medium", which paired

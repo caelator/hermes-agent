@@ -84,6 +84,14 @@ class TestKimiReasoningWireShape:
         assert extra_body == {"thinking": {"type": "disabled"}}
         assert top_level == {}
 
+    def test_k3_uses_max_effort_without_thinking_toggle(self, kimi_profile):
+        """K3 is always-thinking and rejects the legacy thinking toggle."""
+        extra_body, top_level = kimi_profile.build_api_kwargs_extras(
+            model="kimi-k3", reasoning_config={"enabled": False, "effort": "low"}
+        )
+        assert extra_body == {}
+        assert top_level == {"reasoning_effort": "max"}
+
     @pytest.mark.parametrize(
         "reasoning_config",
         [

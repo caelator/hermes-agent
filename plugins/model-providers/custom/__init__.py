@@ -29,6 +29,13 @@ class CustomProfile(ProviderProfile):
         extra_body: dict[str, Any] = {}
         top_level: dict[str, Any] = {}
 
+        # A named custom provider can point at Moonshot directly. K3 is
+        # always-thinking and rejects the generic/Ollama ``think`` toggle, so
+        # its native contract must take precedence over custom-provider rules.
+        model = str(ctx.get("model") or "").strip().lower()
+        if model.rsplit("/", 1)[-1] == "kimi-k3":
+            return {}, {"reasoning_effort": "max"}
+
         # Ollama context window
         if ollama_num_ctx:
             options = extra_body.get("options", {})

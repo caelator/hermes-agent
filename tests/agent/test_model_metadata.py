@@ -1568,6 +1568,12 @@ class TestContextLengthCache:
             assert get_cached_context_length(model, url) == 200000
 
 
+class TestKimiK3Context:
+    def test_kimi_k3_uses_its_official_one_million_token_context_window(self):
+        assert DEFAULT_CONTEXT_LENGTHS["kimi-k3"] == 1_048_576
+        assert get_model_context_length("kimi-k3", provider="kimi-coding") == 1_048_576
+
+
 class TestGrok43StaleCacheGuard:
     """Pre-catalog builds resolved grok-4.3 via the generic 'grok-4' catch-all
     (256,000) and persisted it before the 'grok-4.3' (1M) catalog entry was
